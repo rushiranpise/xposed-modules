@@ -511,8 +511,10 @@ function cleanText(text) {
 // Search-found repos carry no package id: only the official org puts it in the
 // repo name. The APK always does, inside its binary AndroidManifest.xml, so
 // read that entry straight out of the ZIP with a few small range requests
-// instead of downloading the whole APK. Successful results are stored forever;
-// failures are retried after --package-retry-days.
+// instead of downloading the whole APK. A successful result is only trusted for
+// the release it was read from, so a module that renames its package is picked
+// up again with its next release; failures are retried after
+// --package-retry-days.
 
 const PACKAGE_ID_RE = /^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$/;
 const MAX_MANIFEST_BYTES = 4 * 1024 * 1024;
@@ -759,11 +761,19 @@ function packageReleaseKey(entry) {
   return (entry.release && (entry.release.apk_url || entry.release.tag)) || "";
 }
 
+// A stored package id describes the APK it was read from, not the repository.
+// An app can rename its package between releases, and the release asset is the
+// only place that shows the new id, so the cache follows the release.
+function packageCacheValid(entry) {
+  return hasExactPackage(entry) &&
+    entry.package_checked_release === packageReleaseKey(entry);
+}
+
 async function fillMissingPackages(entries, args) {
   const retryMs = args.packageRetryDays * 24 * 60 * 60 * 1000;
   const now = Date.now();
   const candidates = entries.filter((entry) => {
-    if (hasExactPackage(entry)) return false;
+    if (packageCacheValid(entry)) return false;
     if (!entry.release || !entry.release.apk_url) return false;
     const checkedAt = entry.package_checked_at ? new Date(entry.package_checked_at).getTime() : 0;
     if (!checkedAt) return true;
@@ -777,14 +787,20 @@ async function fillMissingPackages(entries, args) {
   let failed = 0;
   let probed = 0;
   const failures = [];
+  const renames = [];
   await runPool(candidates, PACKAGE_CONCURRENCY, async (entry) => {
     const apkKey = packageReleaseKey(entry);
     try {
       const pkg = await readApkPackage(entry.release.apk_url);
       if (pkg) {
+        if (isPackageId(entry.package) && entry.package !== pkg) {
+          renames.push(`${entry.full_name}: ${entry.package} -> ${pkg}`);
+        }
         entry.package = pkg;
+        // Marks this release as read. The next release is probed again, which is
+        // how a renamed package reaches the catalogue.
+        entry.package_checked_release = apkKey;
         delete entry.package_checked_at;
-        delete entry.package_checked_release;
         resolved++;
       } else {
         entry.package_checked_at = new Date().toISOString();
@@ -810,6 +826,9 @@ async function fillMissingPackages(entries, args) {
     if (probed % 100 === 0) console.log(`  ... ${probed}/${candidates.length} APKs probed`);
   });
   console.log(`  Exact package ids from APK manifests: ${resolved} resolved, ${failed} unreadable (${candidates.length} probed)`);
+  if (renames.length > 0) {
+    console.log(`  Package renames: ${renames.slice(0, 5).join("; ")}`);
+  }
   if (failures.length > 0) console.log(`  Unreadable: ${failures.slice(0, 5).join("; ")}`);
 }
 
