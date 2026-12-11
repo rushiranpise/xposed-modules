@@ -45,7 +45,9 @@ GitHub search finds modules that are **not** in the official repository. Every c
 
 Marker paths are probed via `raw.githubusercontent.com` (free - does not count against API rate limits). When `GITHUB_TOKEN` is set (the workflow passes it automatically), candidates that miss every probe get a full git-tree scan, which catches modules with unusual directory layouts. A watched repo that still has no source marker is checked against its release APK's ZIP entries, so APK-only modules can be verified without source.
 
-The search also scans GitHub code for `filename:xposed_init`, `filename:java_init.list` and `filename:native_init.list`. That finds modules whose repository descriptions never mention Xposed, including modern libxposed modules. The pass needs `GITHUB_TOKEN`, reads up to 1,000 results per query, skips forks, and can be turned off with `--no-code-search`.
+The repository queries cover English and Chinese descriptions, plus the `xposed-module`, `lsposed-module`, `lsposed`, `libxposed`, `xposed`, `xposedmodule`, `lspatch` and `edxposed` topics.
+
+The search also scans GitHub code for `filename:xposed_init`, `filename:java_init.list` and `filename:native_init.list`, and for repos that declare `io.github.libxposed:api` or `io.github.libxposed:annotations` in their build files. That finds modules whose repository descriptions never mention Xposed, including modern libxposed modules. A filename hit is a marker file; a dependency hit is only a lead, so it still goes through marker probing. The pass needs `GITHUB_TOKEN`, reads up to 1,000 results per query, skips forks, and can be turned off with `--no-code-search`.
 
 [`data/watchlist.json`](data/watchlist.json) is a small curated list for repos that search misses, or that ship only APKs and have no source for the marker probes. They go through the same verification as every other candidate.
 

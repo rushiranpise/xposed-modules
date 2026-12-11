@@ -63,6 +63,12 @@ const DEFAULT_QUERIES = [
   '"xposed-module" in:name,description',
   '"lsposed module" in:description',
   '"xposed framework" in:description',
+  // Many modules describe themselves only in Chinese, so the English phrases
+  // above never see them. The term covers the space-separated spelling too.
+  "xposed模块 in:description",
+  "topic:xposedmodule",
+  "topic:lspatch",
+  "topic:edxposed",
 ];
 
 // Code-search queries for the files a module needs in its source or APK.
@@ -72,6 +78,11 @@ const CODE_SEARCH_QUERIES = [
   "filename:xposed_init",
   "filename:java_init.list",
   "filename:native_init.list",
+  // Modules that declare libxposed in their build file but never write the
+  // word "Xposed" in the description. These hits are not marker files, so they
+  // still go through the normal marker verification below.
+  '"io.github.libxposed:api"',
+  '"io.github.libxposed:annotations"',
 ];
 
 const DEFAULT_MAX_PAGES = 10; // pages per query; 100 repos per page, API caps at 1000/query
@@ -295,10 +306,15 @@ async function searchMarkerCodeRepos(pages, delay) {
         if (!repo || !repo.full_name || repo.fork) continue;
         const key = repo.full_name.toLowerCase();
         if (!found.has(key)) {
+          // A filename hit is a marker file, so the repo is verified already.
+          // A dependency hit only suggests a module; it gets marker probing.
+          const filenameQuery = query.startsWith("filename:");
           found.set(key, {
             ...repo,
-            _verified: true,
-            _verifiedMarker: item.path || query.replace("filename:", ""),
+            _verified: filenameQuery,
+            _verifiedMarker: filenameQuery
+              ? item.path || query.replace("filename:", "")
+              : null,
           });
         }
       }
