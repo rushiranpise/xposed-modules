@@ -93,6 +93,7 @@ const DEFAULT_PACKAGE_RETRY_DAYS = 7; // re-probe APK manifests that could not b
 const CONCURRENCY = 24; // parallel fetches for verification / metadata
 const PACKAGE_CONCURRENCY = 8; // parallel APK manifest probes (small range requests)
 const CODE_SEARCH_DELAY_MS = 6500; // code search allows only 10 requests/minute
+const MAX_SEARCH_BANDS = 12; // star bands per query, to keep the run bounded
 
 // Marker files that identify a real Xposed/LSPosed module, probed at the
 // most common source-layout paths via raw.githubusercontent.com (no API quota).
@@ -225,8 +226,11 @@ function pickRepo(item) {
   };
 }
 
-async function searchRepositories(query, maxPages, delay) {
-  const found = [];
+// Reads up to maxPages pages of one search query. Returns every item it saw,
+// the match count GitHub reported, and whether a rate limit stopped it early.
+async function searchPageRange(query, maxPages, delay) {
+  const items = [];
+  let total = 0;
   for (let page = 1; page <= maxPages; page++) {
     const url = new URL("https://api.github.com/search/repositories");
     url.searchParams.set("q", withNoForks(query));
@@ -238,21 +242,53 @@ async function searchRepositories(query, maxPages, delay) {
     const res = await githubGet(url);
     if (!res) break;
     if (!res.ok) {
-      if (res.rateLimited) return { found, stopped: true };
+      if (res.rateLimited) return { items, total, stopped: true };
       break;
     }
     const body = await res.json();
-    const items = Array.isArray(body.items) ? body.items : [];
-    if (items.length === 0) break;
-    found.push(...items);
+    const pageItems = Array.isArray(body.items) ? body.items : [];
+    if (pageItems.length === 0) break;
+    items.push(...pageItems);
 
-    const total = body.total_count ?? 0;
-    console.log(`  [${query}] page ${page}: ${items.length} repos (${total} match in total)`);
+    total = body.total_count ?? 0;
+    console.log(`  [${query}] page ${page}: ${pageItems.length} repos (${total} match in total)`);
 
-    if (found.length >= total || items.length < 100) break;
+    if (items.length >= total || pageItems.length < 100) break;
     if (delay > 0) await sleep(delay);
   }
-  return { found, stopped: false };
+  return { items, total, stopped: false };
+}
+
+// GitHub returns at most 1,000 results per search (10 pages of 100). A query
+// sorted by stars therefore loses its low-star tail. When a query has more
+// matches than we read, walk down the star bands:
+//   stars:0..N-1  all repos with fewer stars than the lowest one we saw
+//   stars:N       the unread repos at that boundary value itself
+// Each band is its own query, so each gets its own 1,000-result budget. Bands
+// are disjoint, and results are de-duplicated by full name anyway.
+async function searchRepositories(query, maxPages, delay) {
+  const byName = new Map();
+  const queue = [query];
+  let stopped = false;
+
+  for (let i = 0; i < queue.length && i < MAX_SEARCH_BANDS; i++) {
+    const band = queue[i];
+    const range = await searchPageRange(band, maxPages, delay);
+    stopped = stopped || range.stopped;
+    for (const item of range.items) {
+      if (item.full_name) byName.set(item.full_name.toLowerCase(), item);
+    }
+    if (range.stopped || range.items.length === 0) break;
+    if (range.items.length >= range.total) continue; // band is complete
+    if (/\bstars:/i.test(band)) {
+      console.warn(`  [${band}] still over the result cap at ${range.total} matches; tail is cut`);
+      continue;
+    }
+    const lowest = Math.min(...range.items.map((x) => x.stargazers_count || 0));
+    if (lowest > 0) queue.push(`${band} stars:0..${lowest - 1}`);
+    queue.push(`${band} stars:${lowest}`);
+  }
+  return { found: [...byName.values()], stopped };
 }
 
 // githubGet with a few backoff retries for network errors and 5xx responses.

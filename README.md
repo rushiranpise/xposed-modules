@@ -47,6 +47,8 @@ Marker paths are probed via `raw.githubusercontent.com` (free - does not count a
 
 The repository queries cover English and Chinese descriptions, plus the `xposed-module`, `lsposed-module`, `lsposed`, `libxposed`, `xposed`, `xposedmodule`, `lspatch` and `edxposed` topics.
 
+GitHub caps one search at 1,000 results (10 pages of 100). When a query matches more, the collector reads the rest in star bands: first `stars:0..N-1` for everything below the lowest star count it saw, then `stars:N` for the unread repos at that boundary value. Each band is its own query, so each gets its own 1,000-result budget and low-star modules are not lost.
+
 The search also scans GitHub code for `filename:xposed_init`, `filename:java_init.list` and `filename:native_init.list`, and for repos that declare `io.github.libxposed:api` or `io.github.libxposed:annotations` in their build files. That finds modules whose repository descriptions never mention Xposed, including modern libxposed modules. A filename hit is a marker file; a dependency hit is only a lead, so it still goes through marker probing. The pass needs `GITHUB_TOKEN`, reads up to 1,000 results per query, skips forks, and can be turned off with `--no-code-search`.
 
 [`data/watchlist.json`](data/watchlist.json) is a small curated list for repos that search misses, or that ship only APKs and have no source for the marker probes. They go through the same verification as every other candidate.
