@@ -5,7 +5,7 @@
  * Build a curated list of Xposed/LSPosed module repositories.
  *
  * Usage:
- *   node scripts/find-repos.js [--max-pages N] [--delay MS] [--queries "q1|q2"] [--no-org] [--ignore-ttl-days N] [--release-ttl-days N] [--api-scan N] [--package-retry-days N] [--no-package-scan] [--code-pages N] [--no-code-search]
+ *   node scripts/find-repos.js [--max-pages N] [--delay MS] [--queries "q1|q2"] [--no-org] [--ignore-ttl-days N] [--release-ttl-days N] [--api-scan N] [--package-retry-days N] [--no-package-scan] [--code-pages N] [--no-code-search] [--no-date-split]
  *
  * The list is built from two sources:
  *
@@ -125,6 +125,7 @@ function parseArgs(argv) {
     codeSearch: true,
     codePages: 10,
     apiScan: 0,
+    dateSplit: true,
   };
   for (let i = 2; i < argv.length; i++) {
     switch (argv[i]) {
@@ -157,6 +158,10 @@ function parseArgs(argv) {
         break;
       case "--no-code-search":
         args.codeSearch = false;
+        break;
+      case "--no-date-split":
+        // Measure the star bands alone: over-cap single-star bands stay cut.
+        args.dateSplit = false;
         break;
       case "--api-scan": {
         // Force a git-tree scan for module.prop/module.json even without a token
@@ -264,29 +269,88 @@ async function searchPageRange(query, maxPages, delay) {
 // matches than we read, walk down the star bands:
 //   stars:0..N-1  all repos with fewer stars than the lowest one we saw
 //   stars:N       the unread repos at that boundary value itself
-// Each band is its own query, so each gets its own 1,000-result budget. Bands
-// are disjoint, and results are de-duplicated by full name anyway.
-async function searchRepositories(query, maxPages, delay) {
+// Each band is its own query, so each gets its own 1,000-result budget. A band
+// that is still over the cap is split again by the same rule. Bands may
+// overlap; results are de-duplicated by full name anyway. A single star value
+// cannot be split further, and the zero-star bucket is often the largest, so
+// such a band is split by created date instead.
+
+function dayOf(iso) {
+  const m = String(iso || "").match(/^(\d{4}-\d{2}-\d{2})/);
+  return m ? m[1] : null;
+}
+
+function addDays(day, n) {
+  const d = new Date(`${day}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + n);
+  return d.toISOString().slice(0, 10);
+}
+
+// A band carries its own star and created-date filters so a split on one
+// dimension keeps the other. Both filters become search qualifiers.
+function bandQuery(band) {
+  let q = band.query;
+  if (band.stars) q += ` stars:${band.stars}`;
+  if (band.date) {
+    const { after, before } = band.date;
+    if (after && before) q += ` created:${after}..${before}`;
+    else if (after) q += ` created:>=${after}`;
+    else if (before) q += ` created:<=${before}`;
+  }
+  return q;
+}
+
+// Split a date range at the median created date of the repos already seen.
+// Both halves are new queries. Returns null for a single day (no split left).
+function splitDateBand(band, items) {
+  const days = items.map((x) => dayOf(x.created_at)).filter(Boolean).sort();
+  if (days.length === 0) return null;
+  const range = band.date || { after: null, before: null };
+  if (range.after && range.before && range.after === range.before) return null;
+
+  let pivot = days[Math.floor(days.length / 2)];
+  if (range.after && pivot <= range.after) pivot = addDays(range.after, 1);
+  if (range.before && pivot > range.before) pivot = range.before;
+
+  return [
+    { after: range.after, before: addDays(pivot, -1) },
+    { after: pivot, before: range.before },
+  ];
+}
+
+async function searchRepositories(query, maxPages, delay, dateSplit = true) {
   const byName = new Map();
-  const queue = [query];
+  const queue = [{ query, stars: null, date: null }];
   let stopped = false;
 
   for (let i = 0; i < queue.length && i < MAX_SEARCH_BANDS; i++) {
     const band = queue[i];
-    const range = await searchPageRange(band, maxPages, delay);
+    const bandText = bandQuery(band);
+    const range = await searchPageRange(bandText, maxPages, delay);
     stopped = stopped || range.stopped;
     for (const item of range.items) {
       if (item.full_name) byName.set(item.full_name.toLowerCase(), item);
     }
     if (range.stopped || range.items.length === 0) break;
     if (range.items.length >= range.total) continue; // band is complete
-    if (/\bstars:/i.test(band)) {
-      console.warn(`  [${band}] still over the result cap at ${range.total} matches; tail is cut`);
+
+    // The unseen tail is always at or below the lowest star count seen, so
+    // narrow the star range while the band still covers more than one value.
+    const singleStar = band.stars && !band.stars.includes("..");
+    if (!singleStar) {
+      const lowest = Math.min(...range.items.map((x) => x.stargazers_count || 0));
+      const floor = band.stars ? Number(band.stars.split("..")[0]) : 0;
+      if (lowest > floor) queue.push({ ...band, stars: `${floor}..${lowest - 1}` });
+      queue.push({ ...band, stars: String(lowest) });
       continue;
     }
-    const lowest = Math.min(...range.items.map((x) => x.stargazers_count || 0));
-    if (lowest > 0) queue.push(`${band} stars:0..${lowest - 1}`);
-    queue.push(`${band} stars:${lowest}`);
+
+    const halves = dateSplit ? splitDateBand(band, range.items) : null;
+    if (halves) {
+      for (const date of halves) queue.push({ ...band, date });
+      continue;
+    }
+    console.warn(`  [${bandText}] still over the result cap at ${range.total} matches; tail is cut`);
   }
   return { found: [...byName.values()], stopped };
 }
@@ -1201,7 +1265,7 @@ async function main() {
   console.log(`Source 3: searching GitHub (${args.queries.length} query/queries)...`);
   let rateLimited = false;
   for (const query of args.queries) {
-    const { found, stopped } = await searchRepositories(query, args.maxPages, args.delay);
+    const { found, stopped } = await searchRepositories(query, args.maxPages, args.delay, args.dateSplit);
     candidates.push(...found);
     if (stopped) {
       rateLimited = true;
@@ -1588,6 +1652,10 @@ if (require.main === module) {
 }
 
 module.exports = {
+  bandQuery,
+  probeRepo,
+  searchRepositories,
+  splitDateBand,
   readApkPackage,
   readPackageFromManifest,
   fetchLatestRelease,

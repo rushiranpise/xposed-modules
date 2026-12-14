@@ -47,7 +47,9 @@ Marker paths are probed via `raw.githubusercontent.com` (free - does not count a
 
 The repository queries cover English and Chinese descriptions, plus the `xposed-module`, `lsposed-module`, `lsposed`, `libxposed`, `xposed`, `xposedmodule`, `lspatch` and `edxposed` topics.
 
-GitHub caps one search at 1,000 results (10 pages of 100). When a query matches more, the collector reads the rest in star bands: first `stars:0..N-1` for everything below the lowest star count it saw, then `stars:N` for the unread repos at that boundary value. Each band is its own query, so each gets its own 1,000-result budget and low-star modules are not lost.
+GitHub caps one search at 1,000 results (10 pages of 100). When a query matches more, the collector reads the rest in star bands: first `stars:0..N-1` for everything below the lowest star count it saw, then `stars:N` for the unread repos at that boundary value. Each band is its own query, so each gets its own 1,000-result budget and low-star modules are not lost. A band that is still over the cap is split again by the same rule.
+
+A single star value cannot be split by stars. When such a band is still over the cap (the zero-star bucket of a broad query is often larger than 1,000 repos), it is split by creation date instead: `created:...` before and after the median creation date of the repos already read. One half may still be over the cap and is split again.
 
 The search also scans GitHub code for `filename:xposed_init`, `filename:java_init.list` and `filename:native_init.list`, and for repos that declare `io.github.libxposed:api` or `io.github.libxposed:annotations` in their build files. That finds modules whose repository descriptions never mention Xposed, including modern libxposed modules. A filename hit is a marker file; a dependency hit is only a lead, so it still goes through marker probing. The pass needs `GITHUB_TOKEN`, reads up to 1,000 results per query, skips forks, and can be turned off with `--no-code-search`.
 
@@ -99,7 +101,7 @@ node scripts/build-site.js
 node scripts/find-repos.js [--max-pages N] [--delay MS] [--queries "q1|q2"]
                             [--no-org] [--ignore-ttl-days N] [--release-ttl-days N]
                             [--api-scan N] [--package-retry-days N] [--no-package-scan]
-                            [--code-pages N] [--no-code-search]
+                            [--code-pages N] [--no-code-search] [--no-date-split]
 ```
 
 - `--no-org` — skip the official org crawl
@@ -110,6 +112,7 @@ node scripts/find-repos.js [--max-pages N] [--delay MS] [--queries "q1|q2"]
 - `--no-package-scan` — skip the APK manifest pass
 - `--code-pages N` — pages of `xposed_init` code search to read (default: 10, up to 1,000 results)
 - `--no-code-search` — skip the code search pass
+- `--no-date-split` — skip the created-date split, to measure the star bands alone
 - `--queries` — override the default GitHub search queries
 
 Releases that ship no APK, and entries with no release at all, are checked again on every run instead of being cached for the TTL. A failed release request is retried once in the same run, so a module published since the last run is picked up the next day.
