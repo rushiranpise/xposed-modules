@@ -388,8 +388,135 @@ async function githubGetWithRetry(url, attempts = 3) {
 }
 
 // GitHub's code search finds modules whose descriptions never mention Xposed.
-// It needs a token, has a smaller rate limit, and each query stops at 1,000 results.
-async function searchMarkerCodeRepos(pages, delay) {
+// It needs a token, has a smaller rate limit, and caps one query at 1,000
+// results. A query over the cap is split by file size in bytes: the only
+// code-search filter that can separate files with the same path. Each band is
+// its own query, so it gets its own 1,000-result budget.
+const CODE_SEARCH_SPLIT_AT = 900; // keep a margin below the 1,000-result cap
+const CODE_SEARCH_MAX_BYTES = 384 * 1024 - 1; // files >= 384 KB are not indexed
+const CODE_SIZE_BANDS = [
+  { min: 0, max: 255 },
+  { min: 256, max: 4095 },
+  { min: 4096, max: 65535 },
+  { min: 65536, max: CODE_SEARCH_MAX_BYTES },
+];
+
+function codeSizeQuery(query, band) {
+  return band ? `${query} size:${band.min}..${band.max}` : query;
+}
+
+function splitSizeBand(band) {
+  if (band.min >= band.max) return null;
+  const mid = Math.floor((band.min + band.max) / 2);
+  return [
+    { min: band.min, max: mid },
+    { min: mid + 1, max: band.max },
+  ];
+}
+
+// One page of one code query. Spacing every request, including short bands and
+// the move to the next query, keeps the pass under 10 requests/minute.
+async function codeSearchPage(query, band, page, token, state) {
+  const gap = Math.max(state.delay, CODE_SEARCH_DELAY_MS);
+  const wait = state.lastAt + gap - Date.now();
+  if (state.lastAt && wait > 0) await sleep(wait);
+  state.lastAt = Date.now();
+
+  const url = new URL("https://api.github.com/search/code");
+  url.searchParams.set("q", codeSizeQuery(query, band));
+  url.searchParams.set("per_page", "100");
+  url.searchParams.set("page", String(page));
+
+  const res = await githubGet(url, token);
+  if (!res) return { error: true, stop: true };
+  if (!res.ok) {
+    return { error: true, status: res.status, stop: !!res.rateLimited };
+  }
+  try {
+    const body = await res.json();
+    return {
+      items: Array.isArray(body.items) ? body.items : [],
+      total: body.total_count ?? 0,
+    };
+  } catch {
+    return { error: true };
+  }
+}
+
+// A filename hit is a marker file, so the repo is verified already. A
+// dependency hit only suggests a module; it gets marker probing later.
+function addCodeItems(query, items, found) {
+  const filenameQuery = query.startsWith("filename:");
+  for (const item of items) {
+    const repo = item.repository;
+    if (!repo || !repo.full_name || repo.fork) continue;
+    const key = repo.full_name.toLowerCase();
+    const marker = filenameQuery ? item.path || query.replace("filename:", "") : null;
+    const prev = found.get(key);
+    if (!prev) {
+      found.set(key, { ...repo, _verified: filenameQuery, _verifiedMarker: marker });
+    } else if (filenameQuery && !prev._verified) {
+      prev._verified = true;
+      prev._verifiedMarker = marker;
+    }
+  }
+}
+
+async function readCodePages(query, band, page1, maxPages, token, found, state) {
+  addCodeItems(query, page1.items, found);
+  console.log(`  [code] ${codeSizeQuery(query, band)} page 1: ${page1.items.length} matches (${page1.total} total)`);
+  let lastCount = page1.items.length;
+  let total = page1.total;
+  for (let page = 2; page <= maxPages && lastCount === 100 && (page - 1) * 100 < total; page++) {
+    const res = await codeSearchPage(query, band, page, token, state);
+    if (!res || res.error) {
+      console.warn(`  Code search for ${codeSizeQuery(query, band)} stopped (HTTP ${res?.status ?? "error"}).`);
+      if (res && res.stop) state.stop = true;
+      return;
+    }
+    total = res.total || total;
+    lastCount = res.items.length;
+    addCodeItems(query, res.items, found);
+    console.log(`  [code] ${codeSizeQuery(query, band)} page ${page}: ${res.items.length} matches`);
+  }
+}
+
+async function searchOneCodeQuery(query, maxPages, budget, token, found, state) {
+  const first = await codeSearchPage(query, null, 1, token, state);
+  if (!first || first.error) {
+    console.warn(`  Code search for ${query} stopped (HTTP ${first?.status ?? "error"}).`);
+    if (first && first.stop) state.stop = true;
+    return;
+  }
+  if (first.total <= budget) {
+    await readCodePages(query, null, first, maxPages, token, found, state);
+    return;
+  }
+
+  console.log(`  [code] ${query}: ${first.total} matches, splitting by file size`);
+  const queue = CODE_SIZE_BANDS.map((band) => ({ ...band }));
+  for (let i = 0; i < queue.length && !state.stop; i++) {
+    const band = queue[i];
+    const res = await codeSearchPage(query, band, 1, token, state);
+    if (!res || res.error) {
+      console.warn(`  Code search for ${codeSizeQuery(query, band)} stopped (HTTP ${res?.status ?? "error"}).`);
+      if (res && res.stop) state.stop = true;
+      continue;
+    }
+    if (res.total === 0) continue;
+    if (res.total > budget) {
+      const halves = splitSizeBand(band);
+      if (halves) {
+        queue.splice(i + 1, 0, ...halves);
+        continue;
+      }
+      console.warn(`  [code] ${codeSizeQuery(query, band)} still over the result cap at ${res.total} matches; tail is cut`);
+    }
+    await readCodePages(query, band, res, maxPages, token, found, state);
+  }
+}
+
+async function searchMarkerCodeRepos(pages, delay, queries = CODE_SEARCH_QUERIES) {
   // Code search is stricter than repository search for installation tokens.
   // A user token in CODE_SEARCH_TOKEN gets its own quota.
   const token = process.env.CODE_SEARCH_TOKEN || process.env.GITHUB_TOKEN;
@@ -399,51 +526,12 @@ async function searchMarkerCodeRepos(pages, delay) {
   }
 
   const found = new Map();
-  outer: for (const query of CODE_SEARCH_QUERIES) {
-    for (let page = 1; page <= pages; page++) {
-      const url = new URL("https://api.github.com/search/code");
-      url.searchParams.set("q", query);
-      url.searchParams.set("per_page", "100");
-      url.searchParams.set("page", String(page));
-
-      const res = await githubGet(url, token);
-      if (!res) break outer;
-      if (!res.ok) {
-        console.warn(`  Code search for ${query} stopped (HTTP ${res.status ?? "error"}).`);
-        if (res.rateLimited) break outer;
-        break;
-      }
-
-      let body;
-      try {
-        body = await res.json();
-      } catch {
-        break;
-      }
-      const items = Array.isArray(body.items) ? body.items : [];
-      for (const item of items) {
-        const repo = item.repository;
-        if (!repo || !repo.full_name || repo.fork) continue;
-        const key = repo.full_name.toLowerCase();
-        if (!found.has(key)) {
-          // A filename hit is a marker file, so the repo is verified already.
-          // A dependency hit only suggests a module; it gets marker probing.
-          const filenameQuery = query.startsWith("filename:");
-          found.set(key, {
-            ...repo,
-            _verified: filenameQuery,
-            _verifiedMarker: filenameQuery
-              ? item.path || query.replace("filename:", "")
-              : null,
-          });
-        }
-      }
-      console.log(`  [code] ${query} page ${page}: ${items.length} matches`);
-      if (items.length < 100) break;
-      // Repository search allows ~30 requests/minute; code search allows 10.
-      // Three marker queries would trip that limit at the normal 3s delay.
-      await sleep(Math.max(delay, CODE_SEARCH_DELAY_MS));
-    }
+  const state = { delay, lastAt: 0, stop: false };
+  const maxPages = Math.max(1, pages);
+  const budget = Math.min(maxPages * 100, CODE_SEARCH_SPLIT_AT);
+  for (const query of queries) {
+    if (state.stop) break;
+    await searchOneCodeQuery(query, maxPages, budget, token, found, state);
   }
   return [...found.values()];
 }

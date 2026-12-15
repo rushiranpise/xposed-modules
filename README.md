@@ -53,7 +53,9 @@ GitHub caps one search at 1,000 results (10 pages of 100). When a query matches 
 
 A single star value cannot be split by stars. When such a band is still over the cap (the zero-star bucket of a broad query is often larger than 1,000 repos), it is split by creation date instead: `created:...` before and after the median creation date of the repos already read. One half may still be over the cap and is split again.
 
-The search also scans GitHub code for `filename:xposed_init`, `filename:java_init.list` and `filename:native_init.list`, and for repos that declare `io.github.libxposed:api` or `io.github.libxposed:annotations` in their build files. That finds modules whose repository descriptions never mention Xposed, including modern libxposed modules. A filename hit is a marker file; a dependency hit is only a lead, so it still goes through marker probing. The pass needs `GITHUB_TOKEN`, reads up to 1,000 results per query, skips forks, and can be turned off with `--no-code-search`.
+The search also scans GitHub code for `filename:xposed_init`, `filename:java_init.list` and `filename:native_init.list`, and for repos that declare `io.github.libxposed:api` or `io.github.libxposed:annotations` in their build files. That finds modules whose repository descriptions never mention Xposed, including modern libxposed modules. A filename hit is a marker file; a dependency hit is only a lead, so it still goes through marker probing. The pass needs `GITHUB_TOKEN`, skips forks, and can be turned off with `--no-code-search`.
+
+GitHub caps one code search at 1,000 results (10 pages of 100). When a code query matches more, the collector splits it by file size in bytes (`size:...`): file size is the only code-search filter that can separate files with the same path. Each size band is its own query, so each gets its own 1,000-result budget. A band that is still over the cap is split in half again. A single file size that is still over the cap cannot be split further, and the log reports the cut tail.
 
 [`data/watchlist.json`](data/watchlist.json) is a small curated list for repos that search misses, or that ship only APKs and have no source for the marker probes. They go through the same verification as every other candidate.
 
@@ -112,7 +114,7 @@ node scripts/find-repos.js [--max-pages N] [--delay MS] [--queries "q1|q2"]
 - `--api-scan N` — re-scan module API metadata for `N` repos per run
 - `--package-retry-days` — days before an unreadable APK manifest is probed again (default: 7)
 - `--no-package-scan` — skip the APK manifest pass
-- `--code-pages N` — pages of `xposed_init` code search to read (default: 10, up to 1,000 results)
+- `--code-pages N` - maximum pages to read per code search query (default: 10). Queries over 900 results are split by file size so each band fits under the 1,000-result cap.
 - `--no-code-search` — skip the code search pass
 - `--no-date-split` — skip the created-date split, to measure the star bands alone
 - `--queries` — override the default GitHub search queries
