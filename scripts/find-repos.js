@@ -69,6 +69,13 @@ const DEFAULT_QUERIES = [
   "topic:xposedmodule",
   "topic:lspatch",
   "topic:edxposed",
+  // Newer modules call themselves "Vector module" (libxposed based), or only
+  // mention Vector/LSPosed in the README, which repository search skips unless
+  // in:readme is given. The Korean query covers LSPosed modules whose README is
+  // written in Korean.
+  '"vector module" in:description',
+  '"vector or lsposed" in:readme',
+  "lsposed 모듈 in:readme",
 ];
 
 // Code-search queries for the files a module needs in its source or APK.
@@ -111,6 +118,19 @@ const PROBE_PATHS = [
 
 // Any file with one of these basenames anywhere in a repo's git tree = module.
 const MARKER_BASENAMES = ["xposed_init", "module.prop", "module.json"];
+
+// Merge duplicate candidate records for the same repo. Code search returns a
+// trimmed repository object (no stars, topics or dates), so prefer the full
+// repository-search record and keep the verification flags from both.
+function mergeCandidate(prev, repo) {
+  const richer = repo.stargazers_count !== undefined && prev.stargazers_count === undefined ? repo : prev;
+  const other = richer === repo ? prev : repo;
+  const merged = { ...other, ...richer };
+  merged._verified = !!(prev._verified || repo._verified);
+  merged._verifiedMarker = prev._verifiedMarker || repo._verifiedMarker || null;
+  merged._watchlist = !!(prev._watchlist || repo._watchlist);
+  return merged;
+}
 
 function parseArgs(argv) {
   const args = {
@@ -497,21 +517,28 @@ async function probeRepo(fullName) {
   return { verified: false, marker: null, body: null };
 }
 
+// Files that mark a repo as source code. A repo with a release APK and none of
+// these is release-only, so its APK is the only place a module marker can be.
+const SOURCE_FILE_RE = /\.(java|kt|kts|gradle|groovy|c|cc|cpp|h|hpp|rs|go|smali|s)$/i;
+
 // Scan the whole git tree for marker files (catches unusual layouts).
 // Only used when a token is available; 1 API request per repo.
+// releaseOnly reports a repo with no source files (docs and release assets
+// only): it can still be a module that is verified from its release APK.
 async function treeCheck(repo) {
   const branch = repo.default_branch || "HEAD";
   const url = `https://api.github.com/repos/${repo.full_name}/git/trees/${encodeURIComponent(branch)}?recursive=1`;
   const res = await githubGet(url);
-  if (!res || !res.ok) return { verified: false, marker: null };
+  if (!res || !res.ok) return { verified: false, marker: null, releaseOnly: false };
   try {
     const body = await res.json();
-    const hit = (body.tree || [])
-      .map((f) => f.path)
-      .find((p) => MARKER_BASENAMES.includes(p.split("/").pop()));
-    return hit ? { verified: true, marker: hit } : { verified: false, marker: null };
+    const paths = (body.tree || []).map((f) => f.path);
+    const hit = paths.find((p) => MARKER_BASENAMES.includes(p.split("/").pop()));
+    if (hit) return { verified: true, marker: hit, releaseOnly: false };
+    const hasSource = paths.some((p) => SOURCE_FILE_RE.test(p));
+    return { verified: false, marker: null, releaseOnly: !body.truncated && !hasSource };
   } catch {
-    return { verified: false, marker: null };
+    return { verified: false, marker: null, releaseOnly: false };
   }
 }
 
@@ -1305,15 +1332,37 @@ async function main() {
   }
 
   // Skip repos owned by the official org (already covered by the crawl).
-  const seen = new Set();
+  // Code search returns a trimmed repository object (no stars, topics, language
+  // or dates). When repository search also finds the same repo, keep its full
+  // record; when only the trimmed one is present, fill those fields from the
+  // stored entry so cached stats are not blanked out.
+  const candidateIndex = new Map();
   const toVerify = [];
   for (const repo of candidates) {
     if (!repo.full_name) continue;
     if (repo.owner && repo.owner.login && repo.owner.login.toLowerCase() === ORG.toLowerCase()) continue;
-    if (watchlistNames.has(repo.full_name.toLowerCase())) repo._watchlist = true;
-    if (seen.has(repo.full_name.toLowerCase())) continue;
-    seen.add(repo.full_name.toLowerCase());
-    toVerify.push(repo);
+    const key = repo.full_name.toLowerCase();
+    if (watchlistNames.has(key)) repo._watchlist = true;
+    if (repo.stargazers_count === undefined) {
+      const prevEntry = existingByKey.get(repo.full_name);
+      if (prevEntry) {
+        for (const field of [
+          "stargazers_count", "forks_count", "language", "topics", "archived",
+          "created_at", "updated_at", "pushed_at", "description", "homepage",
+        ]) {
+          if (repo[field] === undefined || repo[field] === null || repo[field] === "") {
+            if (prevEntry[field] !== undefined) repo[field] = prevEntry[field];
+          }
+        }
+      }
+    }
+    const idx = candidateIndex.get(key);
+    if (idx === undefined) {
+      candidateIndex.set(key, toVerify.length);
+      toVerify.push(repo);
+      continue;
+    }
+    toVerify[idx] = mergeCandidate(toVerify[idx], repo);
   }
   console.log(`  ${toVerify.length} unique candidates`);
 
@@ -1347,14 +1396,17 @@ async function main() {
         metadata: parseMarkerBody(probe.body, probe.marker),
       };
     }
+    let apkCheck = !!repo._watchlist;
     if (process.env.GITHUB_TOKEN) {
       const tree = await treeCheck(repo);
       if (tree.verified) return { repo, verdict: "verified", marker: tree.marker, metadata: null };
+      apkCheck = apkCheck || tree.releaseOnly;
     }
 
-    // Last resort for watched APK-only repos: inspect the release APK's ZIP
-    // directory. This is the same marker set the app checks after install.
-    if (repo._watchlist) {
+    // Last resort for APK-only repos (watched, or release-only with no source
+    // files): inspect the release APK's ZIP directory. This is the same marker
+    // set the app checks after install.
+    if (apkCheck) {
       const release = await fetchLatestRelease(repo);
       if (release.status === "ok" && release.release && release.release.apk_url) {
         try {
@@ -1540,7 +1592,13 @@ async function main() {
   let releasedCount = 0;
   const releaseTtlMs = args.releaseTtlDays * 24 * 60 * 60 * 1000;
   const releaseRetry = [];
-  const all = await runPool(sorted, CONCURRENCY, async (entry) => {
+  // The API quota can stop this pass before every entry is refreshed. Work
+  // through the least recently checked entries first so no entry, especially
+  // in the zero-star tail, is skipped on every run.
+  const releaseQueue = [...sorted].sort(
+    (a, b) => entryTime(a.release_fetched_at) - entryTime(b.release_fetched_at)
+  );
+  const all = await runPool(releaseQueue, CONCURRENCY, async (entry) => {
     if (releaseStopped) return entry;
     // Only a release that actually ships an APK is cached. An entry with no
     // release, or with releases that carry no APK, stays un-deep and is checked
@@ -1653,6 +1711,7 @@ if (require.main === module) {
 
 module.exports = {
   bandQuery,
+  mergeCandidate,
   probeRepo,
   searchRepositories,
   splitDateBand,

@@ -43,9 +43,11 @@ GitHub search finds modules that are **not** in the official repository. Every c
 | `META-INF/xposed/native_init.list` | libxposed native entry point |
 | `META-INF/xposed/module.prop` | libxposed module properties |
 
-Marker paths are probed via `raw.githubusercontent.com` (free - does not count against API rate limits). When `GITHUB_TOKEN` is set (the workflow passes it automatically), candidates that miss every probe get a full git-tree scan, which catches modules with unusual directory layouts. A watched repo that still has no source marker is checked against its release APK's ZIP entries, so APK-only modules can be verified without source.
+Marker paths are probed via `raw.githubusercontent.com` (free - does not count against API rate limits). When `GITHUB_TOKEN` is set (the workflow passes it automatically), candidates that miss every probe get a full git-tree scan, which catches modules with unusual directory layouts. A candidate whose git tree has no source files (release-only repo), or a watched repo, is checked against its release APK's ZIP entries, so APK-only modules can be verified without source.
 
-The repository queries cover English and Chinese descriptions, plus the `xposed-module`, `lsposed-module`, `lsposed`, `libxposed`, `xposed`, `xposedmodule`, `lspatch` and `edxposed` topics.
+The repository queries cover English, Chinese and Korean descriptions and READMEs, `Vector module` descriptions, `Vector or LSPosed` READMEs, plus the `xposed-module`, `lsposed-module`, `lsposed`, `libxposed`, `xposed`, `xposedmodule`, `lspatch` and `edxposed` topics.
+
+Code search returns a trimmed repository record without stars, topics or dates. When repository search also finds the same repo, the full record wins; when only the trimmed one is present, the fields are kept from the stored entry.
 
 GitHub caps one search at 1,000 results (10 pages of 100). When a query matches more, the collector reads the rest in star bands: first `stars:0..N-1` for everything below the lowest star count it saw, then `stars:N` for the unread repos at that boundary value. Each band is its own query, so each gets its own 1,000-result budget and low-star modules are not lost. A band that is still over the cap is split again by the same rule.
 
@@ -115,7 +117,7 @@ node scripts/find-repos.js [--max-pages N] [--delay MS] [--queries "q1|q2"]
 - `--no-date-split` — skip the created-date split, to measure the star bands alone
 - `--queries` — override the default GitHub search queries
 
-Releases that ship no APK, and entries with no release at all, are checked again on every run instead of being cached for the TTL. A failed release request is retried once in the same run, so a module published since the last run is picked up the next day.
+Releases that ship no APK, and entries with no release at all, are checked again on every run instead of being cached for the TTL. A failed release request is retried once in the same run, so a module published since the last run is picked up the next day. If the API rate limit stops the release pass, the least recently checked entries go first, so the zero-star tail rotates in instead of being skipped on every run.
 
 ## Data format
 
